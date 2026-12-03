@@ -169,10 +169,7 @@ class NorthgardWorld(World):
 
     def fill_slot_data(self) -> dict[str, Any]:
         if self.is_bifrost():
-            return {
-                "game_mode": "bifrost",
-                "ap_perk_cards": self.options.ap_perk_cards.value,
-            }
+            return {"game_mode": "bifrost"}
         return {
             "game_mode": "conquest",
             "amount_of_locations": self.options.amount_of_locations.value,

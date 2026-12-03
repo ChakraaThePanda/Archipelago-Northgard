@@ -2,7 +2,11 @@
 //! marker-file protocol; this file adds:
 //!   reads  bifrost\card_<Realm>_<Screen>_<K>   that perk card position is an unchecked location
 //!   reads  bifrost\bonus_<Key>_<N>             the slot owns at least N copies of that bonus item
+//!   reads  bifrost\scout_<Realm>_<Screen>_<K>.txt  tooltip text for that AP card
+//!   reads  bifrost\ap_card.png                 the logo drawn on AP cards
 //!   writes bifrost\done\card_<Realm>_<Screen>_<K>  an AP card was picked
+//!   writes bifrost\done\seen_<Realm>_<Screen>_<K>  an AP card was shown (the client hints it)
+//!   reads/writes bifrost\granted\              bonus items already granted, per run and player
 
 use anyhow::{bail, Context, Result};
 use hlbc::opcodes::Opcode;
@@ -310,6 +314,8 @@ const BONUS_CATEGORIES: &[BonusCategory] = &[
     BonusCategory { key: "Nidavellir", cap: 4, source: BonusSource::Fixed(&["BNidavellirFearUnit", "BNidavellirDoTUnit", "BNidavellirTowers", "BNidavellirBarricades"]) },
     BonusCategory { key: "Vanaheim", cap: 4, source: BonusSource::Fixed(&["BVanaheimRootUnit", "BVanaheimConfusionUnit", "BVanaheimTowers", "BVanaheimBarricades"]) },
     BonusCategory { key: "Building", cap: 6, source: BonusSource::Building },
+    // +1 pick on wave reward screens only (the game's heat-mod reward, never offered as a card).
+    BonusCategory { key: "ExtraPick", cap: 1, source: BonusSource::Fixed(&["BModsMoreBonusPick"]) },
 ];
 
 /// `ent.Player.update` (already prepended by the resource-grant patch): grants received
@@ -330,8 +336,8 @@ const BONUS_CATEGORIES: &[BonusCategory] = &[
 /// the save while its record stays. Records therefore hold
 /// "<step>|<id>|<unitId>|<buildingId>|<resId>|<isAdvanced>" (see write_bonus_record): an older
 /// step means the grant was saved; the current step means it may not have been, so the exact
-/// same bonus is granted again unless the player has one with that id. Records from patch v17
-/// and older (just the id) are checked by ownership, and a lost pool copy is re-rolled.
+/// same bonus is granted again unless the player has one with that id. Legacy bare-id records
+/// (just the id) are checked by ownership, and a lost pool copy is re-rolled.
 ///
 /// Each (category, copy) also gets a bool sentinel on ent.Player (fresh every realm) caching
 /// "handled this realm", so after a realm's first tick there are no file checks for it at all,
@@ -775,7 +781,7 @@ pub fn patch_bonus_items(code: &mut Bytecode, env: &Env) -> Result<()> {
                 }
             }
             a.jump(JAlways { offset: 0 }, handled);
-            // Legacy record (patch v17 and older): just the bonus id, no step, so it can't tell
+            // Legacy bare-id record: just the bonus id, no step, so it can't tell
             // whether the run save kept the grant. Decided by what the player owns instead.
             a.bind(legacy);
             a.op(Mov { dst: r_id, src: r_content });
@@ -1097,15 +1103,9 @@ pub fn patch_ap_cards(code: &mut Bytecode, env: &Env) -> Result<()> {
     let (field_tile_dx, _) = find_field_by_name(code, "h2d.Tile", "dx")?;
     let (field_tile_dy, _) = find_field_by_name(code, "h2d.Tile", "dy")?;
     let (field_realm, _) = find_field_by_name(code, "gamesys.bifrost.BifrostManager", "realm")?;
-    let bytes_obj_ty = function(code, fn_get_bytes, "File.getBytes")?.regs.get(1).copied()
-        .context("File.getBytes has no locals")?;
     let any_ty = obj_type(code, "hxd.res.Any")?;
-    let bytes_obj_ty = {
-        // haxe.io.Bytes: the second argument type of Any.fromBytes.
-        let f = function(code, fn_any_from_bytes, "Any.fromBytes")?;
-        let _ = bytes_obj_ty;
-        f.regs[1]
-    };
+    // haxe.io.Bytes: the second argument type of Any.fromBytes.
+    let bytes_obj_ty = function(code, fn_any_from_bytes, "Any.fromBytes")?.regs[1];
     let button_ty = obj_type(code, "ui.elt.BifrostBonusButton")?;
     let bf_ty = obj_type(code, "gamesys.bifrost.BifrostManager")?;
     let array_obj_ty = obj_type(code, "hl.types.ArrayObj")?;

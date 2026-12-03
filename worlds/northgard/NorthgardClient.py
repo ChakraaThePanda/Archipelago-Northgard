@@ -713,7 +713,6 @@ class NorthgardContext(SuperContext):
         self.written_markers: set[str] = set()  # Chapter-item names already marked unlocked on disk
         self.non_linear_mode: bool = False
         self.game_mode: str = "conquest"  # overwritten from slot_data on connect
-        self.bifrost_perk_setting: int = 1  # ap_perk_cards, Bifrost only
         # Bifrost: location id -> the NetworkItem it holds, for AP card tooltips (LocationInfo).
         self.bifrost_scouts: dict = {}
         self.bifrost_scouted: bool = False  # scouted this connection yet
@@ -834,7 +833,6 @@ class NorthgardContext(SuperContext):
             self._apply_room_pin()
             slot_data = args.get("slot_data", {})
             self.game_mode = slot_data.get("game_mode", "conquest")
-            self.bifrost_perk_setting = slot_data.get("ap_perk_cards", 1)
             bifrost_client.set_active(_CONFIG_DIR, self.game_mode == "bifrost")
             self.bifrost_scouted = False
             if self.game_mode == "bifrost":
@@ -1082,13 +1080,14 @@ async def _bifrost_tick(ctx: NorthgardContext) -> None:
     names = bifrost_client.collect_done(_CONFIG_DIR)
     if not names:
         return
-    seen = [i for i in bifrost_client.resolve_seen(names) if i in set(ctx.missing_locations)]
+    missing = set(ctx.missing_locations)
+    seen = [i for i in bifrost_client.resolve_seen(names) if i in missing]
     if seen:
         # AP cards just shown on a perk screen: hint their items (2 = only new hints, no cost).
         await ctx.send_msgs([{"cmd": "LocationScouts", "locations": seen, "create_as_hint": 2}])
     ids, goal, unknown = bifrost_client.resolve_done(names)
-    own = set(ctx.missing_locations) | set(ctx.checked_locations)
-    ids = [i for i in ids if i in own]  # locations this slot actually has (perk setting)
+    own = missing | set(ctx.checked_locations)
+    ids = [i for i in ids if i in own]  # locations this slot actually has
     if ids:
         await ctx.send_msgs([{"cmd": "LocationChecks", "locations": ids}])
     if goal and not ctx.finished_game:

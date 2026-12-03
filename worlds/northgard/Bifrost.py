@@ -11,7 +11,6 @@ list below is part of the save/room compatibility contract: append only, never r
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import ceil
 
 BIFROST_ITEM_BASE = 39190000 + 2000
 BIFROST_LOCATION_BASE = 39190000 + 3000
@@ -33,7 +32,7 @@ def realm_item_name(realm: str) -> str:
 # Vanaheim is last so the earlier realm items keep their ids. Every realm but Midgard is an
 # item; Vanaheim, the final realm, is offered by the game only as a run's last step, and stays
 # greyed out there until its item arrives.
-REALM_ITEMS: list[str] = [realm_item_name(r) for r in [STARTING_REALM, *MIDDLE_REALMS, FINAL_REALM]]
+REALM_ITEMS: list[str] = [realm_item_name(r) for r in ALL_REALMS]
 MIDDLE_REALM_ITEMS: list[str] = [realm_item_name(r) for r in MIDDLE_REALMS]
 FINAL_REALM_ITEM: str = realm_item_name(FINAL_REALM)
 
@@ -65,12 +64,11 @@ BONUS_CATEGORIES: list[BonusCategory] = [
     BonusCategory("Nidavellir", "Nidavellir Bonus", 4),
     BonusCategory("Vanaheim", "Vanaheim Bonus", 4),
     BonusCategory("Building", "Building Unlock", 6),
+    # One more pick on every wave reward screen (the game's own heat-mod reward).
+    BonusCategory("ExtraPick", "Extra Wave Pick", 1),
 ]
 BONUS_ITEMS: list[str] = [c.name for c in BONUS_CATEGORIES]
 MAX_BONUS_ITEMS = sum(c.cap for c in BONUS_CATEGORIES)
-
-# Realm-flavoured categories only make sense once their realm's portal or realm is reachable,
-# but they are all safe to receive at any time: the game simply grants the realm-themed perk.
 
 
 @dataclass(frozen=True)
@@ -84,10 +82,11 @@ PORTAL_IDS: dict[str, str] = {realm: f"{realm}Portal" for realm in [*MIDDLE_REAL
 
 OBJECTIVES: dict[str, ObjectiveInfo] = {
     **{
-        # A portal reward screen offers 4 shared cards (one pick per player), but a map only ever
-        # has one portal, so each extra card position would mean another visit to that realm.
-        # Only position 1 is a location; the other 3 cards are always real perks. Reachable with
-        # any player count: every player picks one of the 4, so position 1 is always available.
+        # A portal reward screen offers 4 shared cards (one pick per player), and each portal can
+        # only be done once per visit, so each extra card position would mean another visit to
+        # reach it. Only position 1 is a location; the other 3 cards are always real perks.
+        # Reachable with any player count: every player picks one of the 4, so position 1 is
+        # always available.
         oid: ObjectiveInfo(oid, f"{realm} Portal", 1)
         for realm, oid in PORTAL_IDS.items()
     },
@@ -114,6 +113,15 @@ REALM_OBJECTIVES: dict[str, list[str]] = {
     "Idavoll": [PORTAL_IDS[r] for r in ["Muspelheim", "Niflheim", "Nidavellir", FINAL_REALM]] + _DEFAULT_OBJECTIVES,
     "Vanaheim": list(_DEFAULT_OBJECTIVES),
 }
+
+
+def objective_spots(realm: str, open_objectives: int) -> int:
+    """How many objective spots a map of this realm should have when `open_objectives` of its
+    objectives still hold a check: enough to clear the realm in about two visits (half its
+    objectives, rounded up), but never more than what is left to do. The patched game only uses
+    this when it is above the vanilla count (2 for 1-2 players, 3 for 3-4)."""
+    return min(-(-len(REALM_OBJECTIVES[realm]) // 2), open_objectives)
+
 
 # Perk screens from defeated waves: waves 1-4 give one (`noBonusWave: 4` in every realm).
 # Positions count across the whole screen: solo shows 6 cards, co-op 3 per player laid out
@@ -174,8 +182,10 @@ def _build_locations() -> list[BifrostLocation]:
                 continue
             screen = _screen_key_objective(realm, oid)
             for k in range(1, info.reward_cards + 1):
+                # A single location card needs no position in its name.
+                suffix = f" - Card {k}" if info.reward_cards > 1 else ""
                 locs.append(BifrostLocation(
-                    f"{realm} - {info.name} Reward - Card {k}", realm, "card", f"card_{screen}_{k}",
+                    f"{realm} - {info.name} Reward{suffix}", realm, "card", f"card_{screen}_{k}",
                     screen=screen, card=k, cards_on_screen=info.reward_cards,
                 ))
     return locs
@@ -186,21 +196,9 @@ BIFROST_LOCATIONS_BY_MARKER: dict[str, BifrostLocation] = {loc.marker: loc for l
 
 BIFROST_VICTORY_LOCATION = f"Complete {FINAL_REALM}"
 
-# ap_perk_cards option values (see Options.ApPerkCards).
-PERK_CARDS_MINIMUM = 0
-PERK_CARDS_HALF = 1
-PERK_CARDS_MAXIMUM = 2
 
-
-def cards_used(cards_on_screen: int, setting: int) -> int:
-    if setting == PERK_CARDS_MINIMUM:
-        return 1
-    if setting == PERK_CARDS_MAXIMUM:
-        return cards_on_screen
-    return ceil(cards_on_screen / 2)
-
-
-def location_enabled(loc: BifrostLocation, perk_setting: int) -> bool:
+def location_enabled(loc: BifrostLocation, perk_cards: int) -> bool:
+    """Whether a location exists for the ap_perk_cards setting (1-6 cards per screen)."""
     if loc.kind != "card":
         return True
-    return loc.card <= cards_used(loc.cards_on_screen, perk_setting)
+    return loc.card <= min(perk_cards, loc.cards_on_screen)

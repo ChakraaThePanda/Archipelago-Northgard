@@ -101,7 +101,7 @@ const FILLER_SEEN_FIELD_PREFIX: &str = "apFillerSeen_";
 // the client's auto-heal re-applies it. Checking for a specific patched feature instead (as
 // an earlier version of this did) misses any later change that doesn't add a new one.
 // Just a counter: what changed in each version is in git history, not here.
-const PATCH_VERSION: u32 = 22;
+const PATCH_VERSION: u32 = 24;
 const PATCH_VERSION_STAMP_PREFIX: &str = "ArchipelagoNorthgardPatchVersion=";
 
 /// The PATCH_VERSION stamped into `code` by cmd_apply, or None if it has none (vanilla, or

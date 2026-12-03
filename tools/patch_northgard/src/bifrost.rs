@@ -1,9 +1,11 @@
-//! Bifrost-mode patches. See the Bifrost design doc and NorthgardClient.py's Bifrost section
-//! for the marker-file protocol these read and write.
+//! Bifrost-mode patches. The full marker-file list (both directions) is in the docstring of
+//! worlds/northgard/bifrost_client.py; this module's own markers are listed below, and
+//! bifrost/items.rs lists the perk-card, bonus and tooltip ones.
 //!
-//! Every patch here is gated on `bifrost\active.flag`: the client writes it only while it is
-//! connected to a Bifrost-mode slot, so a Conquest player (or anyone playing Bifrost with no
-//! client) keeps vanilla Bifrost behavior.
+//! Every patch here is gated on `bifrost\active.flag`. The client writes it when it connects to
+//! a Bifrost-mode slot and removes it only when it connects to a Conquest slot: it stays after
+//! the client closes, so Bifrost progress keeps counting offline. Without the flag (Conquest
+//! players, or Bifrost never played through the client) Bifrost behaves as vanilla.
 //!
 //! Marker files the game READS (written by the client), all under `<config>\bifrost\`:
 //!   active.flag             Bifrost mode is active for the connected slot
@@ -13,6 +15,7 @@
 //!   objmain_<Realm>_<ObjId> that objective's own check (not its reward card) is unchecked
 //!   objprog_<Realm>_<ObjId> that objective or its reward card holds a progression item
 //!   prog_<Realm>            realm holds an unchecked location with a progression item
+//!   spots_<Realm>_<N>       that realm's maps get N objective spots (when above vanilla)
 //! Marker files the game WRITES (read and deleted by the client), under `bifrost\done\`:
 //!   obj_<Realm>_<ObjId>     objective completed
 //!   realm_<Realm>           realm won
@@ -359,8 +362,10 @@ pub fn apply_all(code: &mut Bytecode, env: &Env) -> Result<()> {
     patch_get_next_realms(code, env)?;
     patch_realm_click(code, env)?;
     patch_realm_cards_live(code, env)?;
-    patch_pick_objective(code, env)?;
+    patch_objective_count(code, env)?;
+    patch_niflheim_objective_count(code, env)?;
     patch_complete_objective(code, env)?;
+    patch_befriend_any_teammate(code, env)?;
     patch_bifrost_won(code, env)?;
     items::patch_perk_pick(code, env)?;
     items::patch_bonus_items(code, env)?;
@@ -371,6 +376,8 @@ pub fn apply_all(code: &mut Bytecode, env: &Env) -> Result<()> {
     rewards::patch_reward_fallback(code, env)?;
     rewards::patch_reward_reroll(code, env)?;
     rewards::patch_take_all_owned(code, env)?;
+    // Last: patch_ap_cards and patch_reward_filter read pickObjective's original ops 21-22.
+    patch_pick_objective(code, env)?;
     Ok(())
 }
 
@@ -609,7 +616,6 @@ fn patch_realm_cards_live(code: &mut Bytecode, env: &Env) -> Result<()> {
             bail!("RealmChoiceModule constructor's 4th argument is no longer the BifrostMenu");
         }
         let o = f.ops.clone();
-        let nregs = f.regs.len();
         use Opcode::*;
         let mut a = Assembler::new();
         let skip = a.label();
@@ -620,7 +626,6 @@ fn patch_realm_cards_live(code: &mut Bytecode, env: &Env) -> Result<()> {
         let mut ops = a.finish()?;
         ops.extend(o);
         install(code, ctor, ops, Vec::new(), |i| i.saturating_sub(n))?;
-        let _ = nregs;
     }
 
     let update = find_method_findex(code, "ui.menus.bifrost.BifrostMenu", "update")?;
@@ -693,12 +698,34 @@ fn patch_realm_cards_live(code: &mut Bytecode, env: &Env) -> Result<()> {
 ///   obj_      it still holds any unchecked location (e.g. only its reward card is left)
 const OBJECTIVE_TIERS: [&str; 3] = ["objprog_", "objmain_", "obj_"];
 
-/// `$HBifrost.pickObjective()`: objective spawn priority. Each of its three seeded
-/// `pickRandom(list, rand)` calls (one portal pick, the filtered portal pick, the standard
-/// pick) is replaced in place (see `splice`) with a block that, when Bifrost mode is active,
-/// filters the list down to the best non-empty OBJECTIVE_TIERS tier for the current realm and
-/// picks from that, else from the full list as vanilla does. The block falls through to the op
-/// after the original call, so it never jumps backward into original code.
+/// The objective id of the realm exit (the main objective). It is not a portal or a standard
+/// objective, so pickObjective's alternation leaves it out of the standard count.
+const BIFROST_EXIT_OBJECTIVE: &str = "Bifrost";
+
+/// Most objective spots a map asks for (see emit_objective_spots); the client never asks more.
+const MAX_OBJECTIVE_SPOTS: i32 = 6;
+
+/// Map generation attempts that must fit the extra objective spots. The generator retries a map
+/// that can't place every required spot with a new seed, forever, so after this many failed
+/// attempts the vanilla count is used instead.
+const OBJECTIVE_SPOT_TRIES: i32 = 10;
+
+/// `$HBifrost.pickObjective()`, called once per objective spot while a map is generated (host
+/// only: guests receive the finished map). Vanilla places exactly one portal (the realm's
+/// "OneRandom" pick method), then fills the other spots with standard objectives.
+///
+/// When Bifrost mode is active, a block placed right after the seeded `hxd.Rand` is built (op 21)
+/// picks every spot itself and returns:
+///   - candidates are the realm's portals not on the map yet and its standard objectives not on
+///     the map yet (getStandardObjectives already leaves placed ones out);
+///   - the best OBJECTIVE_TIERS tier with any candidate wins, so objectives that still hold a
+///     check come first, progression ones before all;
+///   - within a tier, portals and standard objectives alternate: a portal when no more portals
+///     than standard objectives are placed so far, else a standard one, falling back to the other
+///     kind when one is empty;
+///   - with no candidate in any tier, the same alternation over every candidate.
+///
+/// With no candidate at all it falls through to the vanilla body (which then behaves as vanilla).
 fn patch_pick_objective(code: &mut Bytecode, env: &Env) -> Result<()> {
     let findex = find_method_findex(code, "$HBifrost", "pickObjective")?;
     let f = function(code, findex, "$HBifrost.pickObjective")?;
@@ -708,19 +735,13 @@ fn patch_pick_objective(code: &mut Bytecode, env: &Env) -> Result<()> {
     let o = f.ops.clone();
     let r = f.regs.clone();
     use Opcode::*;
-    // Each site: (call op index, the ArrayObj the list was cast from).
-    let mut sites = Vec::new();
-    for at in [43usize, 123, 128] {
-        let (dst, fun, arg0, arg1) = match &o[at] {
-            Call2 { dst, fun, arg0, arg1 } => (*dst, fun.0, *arg0, *arg1),
-            other => bail!("pickObjective op{at} changed (expected pickRandom), got {other:?}"),
-        };
-        let src = match &o[at - 1] {
-            SafeCast { dst: d, src } if *d == arg0 => *src,
-            other => bail!("pickObjective op{} changed (expected SafeCast), got {other:?}", at - 1),
-        };
-        sites.push((at, dst, fun, arg0, arg1, src));
-    }
+    let call0 = |at: usize| match &o[at] {
+        Call0 { fun, .. } => Ok(fun.0),
+        other => Err(anyhow::anyhow!("pickObjective op{at} changed (expected Call0), got {other:?}")),
+    };
+    let fn_mandatory = call0(35)?;
+    let fn_standard = call0(126)?;
+    let fn_pick = match &o[43] { Call2 { fun, .. } => fun.0, other => bail!("op43 changed: {other:?}") };
     let (fn_alloc, obj_ty_ref) = match (&o[68], &o[67]) {
         (Call2 { fun, .. }, Type { ty, .. }) => (fun.0, *ty),
         other => bail!("pickObjective ops 67-68 changed: {other:?}"),
@@ -728,6 +749,8 @@ fn patch_pick_objective(code: &mut Bytecode, env: &Env) -> Result<()> {
     let fn_wrap = match &o[70] { Call1 { fun, .. } => fun.0, other => bail!("op70 changed: {other:?}") };
     let field_len = match &o[75] { Field { field, .. } => *field, other => bail!("op75 changed: {other:?}") };
     let field_arr = match &o[81] { Field { field, .. } => *field, other => bail!("op81 changed: {other:?}") };
+    let fn_entries = match &o[91] { Call1 { fun, .. } => fun.0, other => bail!("op91 changed: {other:?}") };
+    let field_kind = match &o[107] { Field { field, .. } => *field, other => bail!("op107 changed: {other:?}") };
     let field_obj_id = match &o[109] { Field { field, .. } => *field, other => bail!("op109 changed: {other:?}") };
     let fn_push = match &o[116] { Call2 { fun, .. } => fun.0, other => bail!("op116 changed: {other:?}") };
     let (g_game, field_inst, fn_get_bifrost) = match (&o[21], &o[22], &o[24]) {
@@ -735,9 +758,18 @@ fn patch_pick_objective(code: &mut Bytecode, env: &Env) -> Result<()> {
         other => bail!("pickObjective ops 21-24 changed: {other:?}"),
     };
     let (field_bf_realm, _) = find_field_by_name(code, "gamesys.bifrost.BifrostManager", "realm")?;
+    let (field_realm_inf, field_realm_props) = match (&o[26], &o[28]) {
+        (Field { field: a, .. }, Field { field: b, .. }) => (*a, *b),
+        other => bail!("pickObjective ops 26-28 changed: {other:?}"),
+    };
+    let gm = function(code, fn_mandatory, "getMandatoryObjectives")?;
+    let (field_mand_list, mand_list_ty) = match &gm.ops[14] {
+        Field { field, .. } => (*field, gm.regs[5]),
+        other => bail!("getMandatoryObjectives op14 changed: {other:?}"),
+    };
+    let exit_kind = konst(code, BIFROST_EXIT_OBJECTIVE);
 
     let active = konst(code, &path_in(&env.bifrost_dir, ACTIVE_FLAG_NAME));
-    // Priority tiers, best first (see the doc comment); each is a marker prefix.
     let tier_prefixes: Vec<Konst> = OBJECTIVE_TIERS
         .iter()
         .map(|p| konst(code, &path_in(&env.bifrost_dir, p)))
@@ -747,86 +779,426 @@ fn patch_pick_objective(code: &mut Bytecode, env: &Env) -> Result<()> {
 
     let mut regs = Regs::new(r.len());
     let sc = Scratch::new(env, &mut regs);
+    let lr = ListRegs {
+        ty: regs.alloc(r[22]),
+        alloc: regs.alloc(r[20]),
+        alloc2: regs.alloc(r[21]),
+        i: regs.alloc(env.i32_ty),
+        len: regs.alloc(env.i32_ty),
+        raw: regs.alloc(r[21]),
+        dyn_: regs.alloc(env.dyn_ty),
+        v: regs.alloc(r[19]),
+        id: regs.alloc(env.string_ty),
+        pfx: regs.alloc(env.string_ty),
+        path: regs.alloc(env.string_ty),
+        tmp_i: regs.alloc(env.i32_ty),
+        zero: regs.alloc(env.i32_ty),
+    };
+    let lk = ListKonsts { obj_ty_ref, fn_alloc, fn_wrap, field_len, field_arr, field_obj_id, fn_push, zero, underscore };
     let r_game = regs.alloc(r[5]);
     let r_inst = regs.alloc(r[4]);
     let r_bf = regs.alloc(r[8]);
     let r_realm = regs.alloc(env.string_ty);
-    let r_type = regs.alloc(r[22]);
-    let r_alloc = regs.alloc(r[20]);
-    let r_alloc2 = regs.alloc(r[21]);
-    let r_filtered = regs.alloc(r[14]);
-    let r_i = regs.alloc(env.i32_ty);
-    let r_len = regs.alloc(env.i32_ty);
-    let r_zero = regs.alloc(env.i32_ty);
-    let r_raw = regs.alloc(r[21]);
-    let r_dyn = regs.alloc(env.dyn_ty);
-    let r_v = regs.alloc(r[19]);
-    let r_id = regs.alloc(env.string_ty);
-    let r_pfx = regs.alloc(env.string_ty);
-    let r_path = regs.alloc(env.string_ty);
-    let r_tmp_i = regs.alloc(env.i32_ty);
+    let r_mand = regs.alloc(r[14]);
+    let r_portals = regs.alloc(r[14]);
+    let r_std = regs.alloc(r[14]);
+    let r_p = regs.alloc(r[14]);
+    let r_s = regs.alloc(r[14]);
+    let r_entries = regs.alloc(r[24]);
+    let r_entry = regs.alloc(r[27]);
+    let r_kind = regs.alloc(r[29]);
+    let r_j = regs.alloc(env.i32_ty);
+    let r_elen = regs.alloc(env.i32_ty);
+    let r_placed_portals = regs.alloc(env.i32_ty);
+    let r_placed_std = regs.alloc(env.i32_ty);
     let r_arrdyn = regs.alloc(r[18]);
+    let r_picked = regs.alloc(r[17]);
+    let r_ret = regs.alloc(r[19]);
+    let r_rinf = regs.alloc(r[13]);
+    let r_rprops = regs.alloc(r[12]);
+    let r_mand_list = regs.alloc(mand_list_ty);
+    let r_exit = regs.alloc(env.string_ty);
 
-    let mut replacements: Vec<Replacement> = Vec::new();
-    for (at, dst, fun, arg0, arg1, src) in sites {
-        let mut a = Assembler::new();
-        let vanilla = a.label();
-        let pick_filtered = a.label();
-        let back = a.label();
-        emit_require_active(&mut a, env, &sc, active, r_pfx, vanilla);
-        a.op(GetGlobal { dst: r_game, global: g_game });
-        a.op(Field { dst: r_inst, obj: r_game, field: field_inst });
-        a.jump(JNull { reg: r_inst, offset: 0 }, vanilla);
-        a.op(Call1 { dst: r_bf, fun: RefFun(fn_get_bifrost), arg0: r_inst });
-        a.jump(JNull { reg: r_bf, offset: 0 }, vanilla);
-        a.op(Field { dst: r_realm, obj: r_bf, field: field_bf_realm });
-        a.jump(JNull { reg: r_realm, offset: 0 }, vanilla);
-        a.jump(JNull { reg: src, offset: 0 }, vanilla);
-        a.op(Int { dst: r_zero, ptr: zero });
-        for prefix in &tier_prefixes {
-            // r_filtered = the list's objectives that have a `<prefix><Realm>_<ObjId>` marker.
-            a.op(Type { dst: r_type, ty: obj_ty_ref });
-            a.op(Call2 { dst: r_alloc, fun: RefFun(fn_alloc), arg0: r_type, arg1: r_zero });
-            a.op(UnsafeCast { dst: r_alloc2, src: r_alloc });
-            a.op(Call1 { dst: r_filtered, fun: RefFun(fn_wrap), arg0: r_alloc2 });
-            a.op(Int { dst: r_i, ptr: zero });
-            let lp = a.label();
-            let done = a.label();
-            let next = a.label();
-            a.bind_loop(lp);
-            a.op(Field { dst: r_len, obj: src, field: field_len });
-            a.jump(JSGte { a: r_i, b: r_len, offset: 0 }, done);
-            a.op(Field { dst: r_raw, obj: src, field: field_arr });
-            a.op(GetArray { dst: r_dyn, array: r_raw, index: r_i });
-            a.op(ToVirtual { dst: r_v, src: r_dyn });
-            a.op(Incr { dst: r_i });
-            a.jump(JNull { reg: r_v, offset: 0 }, next);
-            a.op(Field { dst: r_id, obj: r_v, field: field_obj_id });
-            a.jump(JNull { reg: r_id, offset: 0 }, next);
-            emit_str(&mut a, env, &sc, r_pfx, *prefix);
-            emit_concat(&mut a, env, r_path, r_pfx, r_realm);
-            emit_str(&mut a, env, &sc, r_pfx, underscore);
-            emit_concat(&mut a, env, r_path, r_path, r_pfx);
-            emit_concat(&mut a, env, r_path, r_path, r_id);
-            emit_exists(&mut a, env, sc.boolean, r_path);
-            a.jump(JFalse { cond: sc.boolean, offset: 0 }, next);
-            a.op(Call2 { dst: r_tmp_i, fun: RefFun(fn_push), arg0: r_filtered, arg1: r_v });
-            a.bind(next);
-            a.jump(JAlways { offset: 0 }, lp);
-            a.bind(done);
-            a.op(Field { dst: r_len, obj: r_filtered, field: field_len });
-            a.jump(JSGt { a: r_len, b: r_zero, offset: 0 }, pick_filtered);
-        }
-        a.bind(vanilla);
-        a.op(Call2 { dst, fun: RefFun(fun), arg0, arg1 });
-        a.jump(JAlways { offset: 0 }, back);
-        a.bind(pick_filtered);
-        a.op(SafeCast { dst: r_arrdyn, src: r_filtered });
-        a.op(Call2 { dst, fun: RefFun(fun), arg0: r_arrdyn, arg1 });
-        a.bind(back); // falls through to the op after the original call
-        replacements.push(Replacement { at, block: a.finish()?, external: Vec::new() });
+    let mut a = Assembler::new();
+    let vanilla = a.label();
+    emit_require_active(&mut a, env, &sc, active, lr.pfx, vanilla);
+    a.op(GetGlobal { dst: r_game, global: g_game });
+    a.op(Field { dst: r_inst, obj: r_game, field: field_inst });
+    a.jump(JNull { reg: r_inst, offset: 0 }, vanilla);
+    a.op(Call1 { dst: r_bf, fun: RefFun(fn_get_bifrost), arg0: r_inst });
+    a.jump(JNull { reg: r_bf, offset: 0 }, vanilla);
+    a.op(Field { dst: r_realm, obj: r_bf, field: field_bf_realm });
+    a.jump(JNull { reg: r_realm, offset: 0 }, vanilla);
+    a.op(Call1 { dst: r_entries, fun: RefFun(fn_entries), arg0: r_bf });
+    a.jump(JNull { reg: r_entries, offset: 0 }, vanilla);
+    a.op(Int { dst: lr.zero, ptr: zero });
+
+    // r_portals = the realm's portals with no objective entry of that kind on the map yet.
+    emit_new_list(&mut a, &lr, &lk, r_portals);
+    a.op(Int { dst: r_placed_portals, ptr: zero });
+    let portals_done = a.label();
+    // getMandatoryObjectives throws on a realm with no mandatory list (Vanaheim has none).
+    a.op(Field { dst: r_rinf, obj: r_bf, field: field_realm_inf });
+    a.jump(JNull { reg: r_rinf, offset: 0 }, portals_done);
+    a.op(Field { dst: r_rprops, obj: r_rinf, field: field_realm_props });
+    a.jump(JNull { reg: r_rprops, offset: 0 }, portals_done);
+    a.op(Field { dst: r_mand_list, obj: r_rprops, field: field_mand_list });
+    a.jump(JNull { reg: r_mand_list, offset: 0 }, portals_done);
+    a.op(Call0 { dst: r_mand, fun: RefFun(fn_mandatory) });
+    a.jump(JNull { reg: r_mand, offset: 0 }, portals_done);
+    a.op(Field { dst: r_placed_portals, obj: r_mand, field: field_len });
+    a.op(Int { dst: lr.i, ptr: zero });
+    let lp = a.label();
+    let next = a.label();
+    a.bind_loop(lp);
+    a.op(Field { dst: lr.len, obj: r_mand, field: field_len });
+    a.jump(JSGte { a: lr.i, b: lr.len, offset: 0 }, portals_done);
+    a.op(Field { dst: lr.raw, obj: r_mand, field: field_arr });
+    a.op(GetArray { dst: lr.dyn_, array: lr.raw, index: lr.i });
+    a.op(ToVirtual { dst: lr.v, src: lr.dyn_ });
+    a.op(Incr { dst: lr.i });
+    a.jump(JNull { reg: lr.v, offset: 0 }, next);
+    a.op(Field { dst: lr.id, obj: lr.v, field: field_obj_id });
+    a.op(Int { dst: r_j, ptr: zero });
+    let inner = a.label();
+    let inner_next = a.label();
+    let not_placed = a.label();
+    a.bind_loop(inner);
+    a.op(Field { dst: r_elen, obj: r_entries, field: field_len });
+    a.jump(JSGte { a: r_j, b: r_elen, offset: 0 }, not_placed);
+    a.op(Field { dst: lr.raw, obj: r_entries, field: field_arr });
+    a.op(GetArray { dst: lr.dyn_, array: lr.raw, index: r_j });
+    a.op(UnsafeCast { dst: r_entry, src: lr.dyn_ });
+    a.op(Incr { dst: r_j });
+    a.jump(JNull { reg: r_entry, offset: 0 }, inner_next);
+    a.op(Field { dst: r_kind, obj: r_entry, field: field_kind });
+    a.jump(JNotEq { a: r_kind, b: lr.id, offset: 0 }, inner_next);
+    a.jump(JAlways { offset: 0 }, next); // already on the map
+    a.bind(inner_next);
+    a.jump(JAlways { offset: 0 }, inner);
+    a.bind(not_placed);
+    a.op(Call2 { dst: lr.tmp_i, fun: RefFun(fn_push), arg0: r_portals, arg1: lr.v });
+    a.bind(next);
+    a.jump(JAlways { offset: 0 }, lp);
+    a.bind(portals_done);
+    // placed portals = portals - unplaced ones; placed standard = every other entry but the
+    // Bifrost exit.
+    a.op(Field { dst: lr.len, obj: r_portals, field: field_len });
+    a.op(Sub { dst: r_placed_portals, a: r_placed_portals, b: lr.len });
+    a.op(Field { dst: r_elen, obj: r_entries, field: field_len });
+    a.op(Sub { dst: r_placed_std, a: r_elen, b: r_placed_portals });
+    emit_str(&mut a, env, &sc, r_exit, exit_kind);
+    a.op(Int { dst: r_j, ptr: zero });
+    let exit_lp = a.label();
+    let exit_next = a.label();
+    let exit_done = a.label();
+    a.bind_loop(exit_lp);
+    a.op(Field { dst: r_elen, obj: r_entries, field: field_len });
+    a.jump(JSGte { a: r_j, b: r_elen, offset: 0 }, exit_done);
+    a.op(Field { dst: lr.raw, obj: r_entries, field: field_arr });
+    a.op(GetArray { dst: lr.dyn_, array: lr.raw, index: r_j });
+    a.op(UnsafeCast { dst: r_entry, src: lr.dyn_ });
+    a.op(Incr { dst: r_j });
+    a.jump(JNull { reg: r_entry, offset: 0 }, exit_next);
+    a.op(Field { dst: r_kind, obj: r_entry, field: field_kind });
+    a.jump(JNotEq { a: r_kind, b: r_exit, offset: 0 }, exit_next);
+    a.op(Decr { dst: r_placed_std });
+    a.bind(exit_next);
+    a.jump(JAlways { offset: 0 }, exit_lp);
+    a.bind(exit_done);
+
+    a.op(Call0 { dst: r_std, fun: RefFun(fn_standard) });
+    a.jump(JNull { reg: r_std, offset: 0 }, vanilla);
+
+    // Returns pickRandom(list) when the list isn't empty; falls through otherwise.
+    let emit_pick = |a: &mut Assembler, list: Reg| {
+        let skip = a.label();
+        a.op(Field { dst: lr.len, obj: list, field: field_len });
+        a.jump(JSLte { a: lr.len, b: lr.zero, offset: 0 }, skip);
+        a.op(SafeCast { dst: r_arrdyn, src: list });
+        a.op(Call2 { dst: r_picked, fun: RefFun(fn_pick), arg0: r_arrdyn, arg1: Reg(0) });
+        a.op(ToVirtual { dst: r_ret, src: r_picked });
+        a.op(Ret { ret: r_ret });
+        a.bind(skip);
+    };
+    // Picks from `portals` or `standard`, whichever kind is behind; falls through if both empty.
+    let emit_choose = |a: &mut Assembler, portals: Reg, standard: Reg| {
+        let standard_first = a.label();
+        let done = a.label();
+        a.jump(JSGt { a: r_placed_portals, b: r_placed_std, offset: 0 }, standard_first);
+        emit_pick(a, portals);
+        emit_pick(a, standard);
+        a.jump(JAlways { offset: 0 }, done);
+        a.bind(standard_first);
+        emit_pick(a, standard);
+        emit_pick(a, portals);
+        a.bind(done);
+    };
+    for prefix in &tier_prefixes {
+        emit_tier_filter(&mut a, env, &sc, &lr, &lk, r_portals, r_p, r_realm, *prefix);
+        emit_tier_filter(&mut a, env, &sc, &lr, &lk, r_std, r_s, r_realm, *prefix);
+        emit_choose(&mut a, r_p, r_s);
     }
-    let (ops, old_of_new) = splice(&o, replacements)?;
+    emit_choose(&mut a, r_portals, r_std);
+    a.bind(vanilla);
+    a.op(o[21].clone()); // the op this block replaces
+    let block = a.finish()?;
+    let (ops, old_of_new) = splice(&o, vec![Replacement { at: 21, block, external: Vec::new() }])?;
+    install(code, findex, ops, regs.new, |i| old_of_new[i])
+}
+
+/// Registers the list helpers below share (all allocated in the patched function).
+struct ListRegs {
+    ty: Reg,
+    alloc: Reg,
+    alloc2: Reg,
+    i: Reg,
+    len: Reg,
+    raw: Reg,
+    dyn_: Reg,
+    v: Reg,
+    id: Reg,
+    pfx: Reg,
+    path: Reg,
+    tmp_i: Reg,
+    zero: Reg,
+}
+
+/// pickObjective's own list type, functions and fields, for the list helpers below.
+struct ListKonsts {
+    obj_ty_ref: RefType,
+    fn_alloc: usize,
+    fn_wrap: usize,
+    field_len: RefField,
+    field_arr: RefField,
+    field_obj_id: RefField,
+    fn_push: usize,
+    zero: RefInt,
+    underscore: Konst,
+}
+
+/// `out = []` (an empty objective list).
+fn emit_new_list(a: &mut Assembler, lr: &ListRegs, lk: &ListKonsts, out: Reg) {
+    use Opcode::*;
+    a.op(Type { dst: lr.ty, ty: lk.obj_ty_ref });
+    a.op(Int { dst: lr.tmp_i, ptr: lk.zero });
+    a.op(Call2 { dst: lr.alloc, fun: RefFun(lk.fn_alloc), arg0: lr.ty, arg1: lr.tmp_i });
+    a.op(UnsafeCast { dst: lr.alloc2, src: lr.alloc });
+    a.op(Call1 { dst: out, fun: RefFun(lk.fn_wrap), arg0: lr.alloc2 });
+}
+
+/// `out` = the objectives of `src` that have a `<prefix><Realm>_<ObjId>` marker.
+#[allow(clippy::too_many_arguments)]
+fn emit_tier_filter(a: &mut Assembler, env: &Env, sc: &Scratch, lr: &ListRegs, lk: &ListKonsts, src: Reg, out: Reg, realm: Reg, prefix: Konst) {
+    use Opcode::*;
+    emit_new_list(a, lr, lk, out);
+    a.op(Int { dst: lr.i, ptr: lk.zero });
+    let lp = a.label();
+    let done = a.label();
+    let next = a.label();
+    a.bind_loop(lp);
+    a.op(Field { dst: lr.len, obj: src, field: lk.field_len });
+    a.jump(JSGte { a: lr.i, b: lr.len, offset: 0 }, done);
+    a.op(Field { dst: lr.raw, obj: src, field: lk.field_arr });
+    a.op(GetArray { dst: lr.dyn_, array: lr.raw, index: lr.i });
+    a.op(ToVirtual { dst: lr.v, src: lr.dyn_ });
+    a.op(Incr { dst: lr.i });
+    a.jump(JNull { reg: lr.v, offset: 0 }, next);
+    a.op(Field { dst: lr.id, obj: lr.v, field: lk.field_obj_id });
+    a.jump(JNull { reg: lr.id, offset: 0 }, next);
+    emit_str(a, env, sc, lr.pfx, prefix);
+    emit_concat(a, env, lr.path, lr.pfx, realm);
+    emit_str(a, env, sc, lr.pfx, lk.underscore);
+    emit_concat(a, env, lr.path, lr.path, lr.pfx);
+    emit_concat(a, env, lr.path, lr.path, lr.id);
+    emit_exists(a, env, sc.boolean, lr.path);
+    a.jump(JFalse { cond: sc.boolean, offset: 0 }, next);
+    a.op(Call2 { dst: lr.tmp_i, fun: RefFun(lk.fn_push), arg0: out, arg1: lr.v });
+    a.bind(next);
+    a.jump(JAlways { offset: 0 }, lp);
+    a.bind(done);
+}
+
+/// Raises `count` (an i32 register holding the vanilla objective spot count) to what the client
+/// asks for this realm: the client writes `spots_<Realm>_<N>` (see bifrost_client.py) so a realm
+/// can be fully cleared in about two visits. Only N above the vanilla count changes anything.
+/// `bf` holds the BifrostManager; jumps to `done` (or falls through) when finished.
+#[allow(clippy::too_many_arguments)]
+fn emit_objective_spots(
+    a: &mut Assembler, env: &Env, sc: &Scratch, bf: Reg, field_bf_realm: RefField, realm: Reg,
+    path: Reg, tmp: Reg, n_reg: Reg, count: Reg, spots: &[(i32, Konst, RefInt)], spots_prefix: Konst,
+) {
+    use Opcode::*;
+    let done = a.label();
+    a.op(Field { dst: realm, obj: bf, field: field_bf_realm });
+    a.jump(JNull { reg: realm, offset: 0 }, done);
+    for (_, suffix, n) in spots {
+        let next = a.label();
+        emit_str(a, env, sc, tmp, spots_prefix);
+        emit_concat(a, env, path, tmp, realm);
+        emit_str(a, env, sc, tmp, *suffix);
+        emit_concat(a, env, path, path, tmp);
+        emit_exists(a, env, sc.boolean, path);
+        a.jump(JFalse { cond: sc.boolean, offset: 0 }, next);
+        a.op(Int { dst: n_reg, ptr: *n });
+        a.jump(JSLte { a: n_reg, b: count, offset: 0 }, done);
+        a.op(Mov { dst: count, src: n_reg });
+        a.jump(JAlways { offset: 0 }, done);
+        a.bind(next);
+    }
+    a.bind(done);
+}
+
+/// The (N, "_N" suffix, N constant) list emit_objective_spots checks, largest first.
+fn objective_spot_konsts(code: &mut Bytecode) -> Vec<(i32, Konst, RefInt)> {
+    (3..=MAX_OBJECTIVE_SPOTS)
+        .rev()
+        .map(|n| (n, konst(code, &format!("_{n}")), int_konst(code, n)))
+        .collect()
+}
+
+/// `RulesManager.initProbas`: every realm but Niflheim sets its objective spot count here, as the
+/// min and max of the BifrostObjectiveSpawner place modifier (op 1065 has just read the vanilla
+/// count from cstBifrost countPerPlayer into reg9). When Bifrost mode is active, a block before
+/// op 1066 raises it per emit_objective_spots, during the first OBJECTIVE_SPOT_TRIES generation
+/// attempts of the map (initProbas runs again on every attempt).
+fn patch_objective_count(code: &mut Bytecode, env: &Env) -> Result<()> {
+    let findex = find_method_findex(code, "gamesys.rules.RulesManager", "initProbas")?;
+    let f = function(code, findex, "RulesManager.initProbas")?;
+    if f.ops.len() != 3186 || f.regs.len() != 64 {
+        bail!("RulesManager.initProbas shape changed (expected 3186 ops / 64 regs, got {} / {})", f.ops.len(), f.regs.len());
+    }
+    let o = f.ops.clone();
+    let r = f.regs.clone();
+    use Opcode::*;
+    let count = Reg(9);
+    let shape_ok = matches!(o[1063], Field { dst, .. } if dst == count)
+        && matches!(o[1065], ToInt { dst, .. } if dst == count)
+        && matches!(o[1066], NullCheck { reg } if reg == Reg(1))
+        && matches!(o[1073], DynSet { .. })
+        && matches!(o[1075], DynSet { .. });
+    if !shape_ok {
+        bail!("RulesManager.initProbas ops 1063-1075 changed. Northgard build mismatch?");
+    }
+    let fn_get_game = match &o[1043] { Call1 { fun, .. } => fun.0, other => bail!("initProbas op1043 changed: {other:?}") };
+    let fn_get_bifrost = find_method_findex(code, "Game", "get_bifrost")?;
+    let (field_generator, generator_ty) = find_field_by_name(code, "Game", "generator")?;
+    let (field_tries, _) = find_field_by_name(code, "map.Generator", "nbTries")?;
+    let (field_bf_realm, _) = find_field_by_name(code, "gamesys.bifrost.BifrostManager", "realm")?;
+    let bf_ty = obj_type(code, "gamesys.bifrost.BifrostManager")?;
+    let active = konst(code, &path_in(&env.bifrost_dir, ACTIVE_FLAG_NAME));
+    let spots_prefix = konst(code, &path_in(&env.bifrost_dir, "spots_"));
+    let spots = objective_spot_konsts(code);
+    let max_tries = int_konst(code, OBJECTIVE_SPOT_TRIES);
+
+    let mut regs = Regs::new(r.len());
+    let sc = Scratch::new(env, &mut regs);
+    let r_game = regs.alloc(r[28]);
+    let r_gen = regs.alloc(generator_ty);
+    let r_tries = regs.alloc(env.i32_ty);
+    let r_k = regs.alloc(env.i32_ty);
+    let r_bf = regs.alloc(bf_ty);
+    let r_realm = regs.alloc(env.string_ty);
+    let r_path = regs.alloc(env.string_ty);
+    let r_tmp = regs.alloc(env.string_ty);
+    let r_n = regs.alloc(env.i32_ty);
+
+    let mut a = Assembler::new();
+    let done = a.label();
+    emit_require_active(&mut a, env, &sc, active, r_tmp, done);
+    a.op(Call1 { dst: r_game, fun: RefFun(fn_get_game), arg0: Reg(0) });
+    a.jump(JNull { reg: r_game, offset: 0 }, done);
+    a.op(Field { dst: r_gen, obj: r_game, field: field_generator });
+    a.jump(JNull { reg: r_gen, offset: 0 }, done);
+    a.op(Field { dst: r_tries, obj: r_gen, field: field_tries });
+    a.op(Int { dst: r_k, ptr: max_tries });
+    a.jump(JSGte { a: r_tries, b: r_k, offset: 0 }, done);
+    a.op(Call1 { dst: r_bf, fun: RefFun(fn_get_bifrost), arg0: r_game });
+    a.jump(JNull { reg: r_bf, offset: 0 }, done);
+    emit_objective_spots(&mut a, env, &sc, r_bf, field_bf_realm, r_realm, r_path, r_tmp, r_n, count, &spots, spots_prefix);
+    a.bind(done);
+    a.op(o[1066].clone());
+    let block = a.finish()?;
+    let (ops, old_of_new) = splice(&o, vec![Replacement { at: 1066, block, external: Vec::new() }])?;
+    install(code, findex, ops, regs.new, |i| old_of_new[i])
+}
+
+/// `ZoneGeneration.placeVictoryBuildings`: Niflheim places its objective spots itself, in a loop
+/// of count+1 (the first spot is the Bifrost exit). When Bifrost mode is active:
+///   - a block before op 176 raises the count (reg13, just read from countPerPlayer) per
+///     emit_objective_spots;
+///   - op 254, the "No zone to place objective n° X" throw, instead ends the loop once the exit
+///     and the vanilla count of objectives are placed (spot index reg21 above the count from
+///     before the raise), so a crowded map just gets fewer extra objectives. Earlier spots still
+///     throw as vanilla does.
+fn patch_niflheim_objective_count(code: &mut Bytecode, env: &Env) -> Result<()> {
+    let findex = find_method_findex(code, "map.ZoneGeneration", "placeVictoryBuildings")?;
+    let f = function(code, findex, "ZoneGeneration.placeVictoryBuildings")?;
+    if f.ops.len() != 1052 || f.regs.len() != 59 {
+        bail!("placeVictoryBuildings shape changed (expected 1052 ops / 59 regs, got {} / {})", f.ops.len(), f.regs.len());
+    }
+    let o = f.ops.clone();
+    let r = f.regs.clone();
+    use Opcode::*;
+    let count = Reg(13);
+    let index = Reg(21);
+    let shape_ok = matches!(o[173], Field { dst, .. } if dst == count)
+        && matches!(o[175], ToInt { dst, .. } if dst == count)
+        && matches!(o[176], Int { dst, .. } if dst == index)
+        && matches!(o[177], Add { dst, .. } if dst == count)
+        && matches!(o[179], JSGte { a, b, .. } if a == Reg(12) && b == count)
+        && matches!(o[180], Mov { dst, .. } if dst == index)
+        && matches!(o[254], GetGlobal { .. })
+        && matches!(o[279], Throw { .. })
+        && matches!(o[293], Bool { dst, value: true } if dst == Reg(3))
+        && matches!(o[294], Ret { .. });
+    if !shape_ok {
+        bail!("placeVictoryBuildings ops 173-180/254/279/293 changed. Northgard build mismatch?");
+    }
+    let field_game = match &o[153] { GetThis { field, .. } => *field, other => bail!("placeVictoryBuildings op153 changed: {other:?}") };
+    let fn_get_bifrost = find_method_findex(code, "Game", "get_bifrost")?;
+    let (field_bf_realm, _) = find_field_by_name(code, "gamesys.bifrost.BifrostManager", "realm")?;
+    let bf_ty = obj_type(code, "gamesys.bifrost.BifrostManager")?;
+    let active = konst(code, &path_in(&env.bifrost_dir, ACTIVE_FLAG_NAME));
+    let spots_prefix = konst(code, &path_in(&env.bifrost_dir, "spots_"));
+    let spots = objective_spot_konsts(code);
+
+    let mut regs = Regs::new(r.len());
+    let sc = Scratch::new(env, &mut regs);
+    let r_game = regs.alloc(r[18]);
+    let r_bf = regs.alloc(bf_ty);
+    let r_realm = regs.alloc(env.string_ty);
+    let r_path = regs.alloc(env.string_ty);
+    let r_tmp = regs.alloc(env.string_ty);
+    let r_n = regs.alloc(env.i32_ty);
+    let r_vanilla = regs.alloc(env.i32_ty);
+
+    let mut a = Assembler::new();
+    let done = a.label();
+    a.op(Mov { dst: r_vanilla, src: count });
+    emit_require_active(&mut a, env, &sc, active, r_tmp, done);
+    a.op(GetThis { dst: r_game, field: field_game });
+    a.jump(JNull { reg: r_game, offset: 0 }, done);
+    a.op(Call1 { dst: r_bf, fun: RefFun(fn_get_bifrost), arg0: r_game });
+    a.jump(JNull { reg: r_bf, offset: 0 }, done);
+    emit_objective_spots(&mut a, env, &sc, r_bf, field_bf_realm, r_realm, r_path, r_tmp, r_n, count, &spots, spots_prefix);
+    a.bind(done);
+    a.op(o[176].clone());
+    let raise = a.finish()?;
+
+    let mut a = Assembler::new();
+    let throw = a.label();
+    emit_require_active(&mut a, env, &sc, active, r_tmp, throw);
+    a.jump(JSLte { a: index, b: r_vanilla, offset: 0 }, throw);
+    a.jump_original(JAlways { offset: 0 }, 293);
+    a.bind(throw);
+    a.op(o[254].clone());
+    let (stop, external) = a.finish_with_externals()?;
+
+    let (ops, old_of_new) = splice(&o, vec![
+        Replacement { at: 176, block: raise, external: Vec::new() },
+        Replacement { at: 254, block: stop, external },
+    ])?;
     install(code, findex, ops, regs.new, |i| old_of_new[i])
 }
 
@@ -960,6 +1332,42 @@ fn patch_complete_objective(code: &mut Bytecode, env: &Env) -> Result<()> {
     let findex = find_method_findex(code, "gamesys.bifrost.BifrostManager", "completeObjective")?;
     let (field_kind, _) = find_field_by_name(code, "gamesys.bifrost.BifrostObjective", "kind")?;
     prepend_done_marker(code, env, findex, "BifrostManager.completeObjective", "obj_", Some((Reg(1), field_kind)))
+}
+
+/// `BifrostObjective.getCurrentValue`, the Befriend branch: vanilla counts a Befriend objective
+/// as done only when the faction befriended the team leader (op 167, isBefriendedWith). Factions
+/// befriend whichever player maxes their own reputation first and allow only one (Giants have
+/// singleBefriend), so in co-op a guest befriending them left the objective stuck at 0/1 for the
+/// rest of the map, with no check and no recruit camp. When Bifrost mode is active it uses
+/// isBefriendedWithTeamOf instead (same arguments), so a befriend by anyone on the team counts.
+fn patch_befriend_any_teammate(code: &mut Bytecode, env: &Env) -> Result<()> {
+    let findex = find_method_findex(code, "gamesys.bifrost.BifrostObjective", "getCurrentValue")?;
+    let fn_with = find_method_findex(code, "ent.NeutralFaction", "isBefriendedWith")?;
+    let fn_team = find_method_findex(code, "ent.NeutralFaction", "isBefriendedWithTeamOf")?;
+    let f = function(code, findex, "BifrostObjective.getCurrentValue")?;
+    let o = f.ops.clone();
+    let nregs = f.regs.len();
+    let (dst, arg0, arg1) = match o.get(167) {
+        Some(Opcode::Call2 { dst, fun, arg0, arg1 }) if fun.0 == fn_with => (*dst, *arg0, *arg1),
+        other => bail!("getCurrentValue op167 changed (expected isBefriendedWith), got {other:?}"),
+    };
+    let active = konst(code, &path_in(&env.bifrost_dir, ACTIVE_FLAG_NAME));
+
+    let mut regs = Regs::new(nregs);
+    let sc = Scratch::new(env, &mut regs);
+    let r_tmp = regs.alloc(env.string_ty);
+
+    use Opcode::*;
+    let mut a = Assembler::new();
+    let vanilla = a.label();
+    emit_require_active(&mut a, env, &sc, active, r_tmp, vanilla);
+    a.op(Call2 { dst, fun: RefFun(fn_team), arg0, arg1 });
+    a.jump_original(JAlways { offset: 0 }, 168);
+    a.bind(vanilla);
+    let (mut block, external) = a.finish_with_externals()?;
+    block.push(o[167].clone());
+    let (ops, old_of_new) = splice(&o, vec![Replacement { at: 167, block, external }])?;
+    install(code, findex, ops, regs.new, |i| old_of_new[i])
 }
 
 /// `BifrostManager.onBifrostWon()`: writes `done\realm_<Realm>`.

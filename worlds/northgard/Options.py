@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from Options import Range, Choice, PerGameCommonOptions
+from Options import Range, NamedRange, Choice, PerGameCommonOptions
 
 # Every option is documented the same way: the first line says which mode it applies to and
 # what it does; Choice options then list each value as "value: meaning". Northgard.yaml's
@@ -48,19 +48,16 @@ class Chapter7Requirement(Range):
     default = 5
 
 
-class ApPerkCards(Choice):
-    """Bifrost only. How many cards on each perk screen are locations. Picking one sends a check
-    instead of giving the perk; once sent, that card shows a real perk on later visits. Portal
-    rewards always have one location card.
-
-    minimum: 1 card per screen.
-    half: half the cards, rounded up.
-    maximum: every card."""
+class ApPerkCards(NamedRange):
+    """Bifrost only. How many cards on each wave reward screen (6 cards) are locations. Picking
+    one sends a check instead of giving the perk; once sent, that card shows a real perk on later
+    visits. Objective rewards always have one location card."""
     display_name = "AP Perk Cards (Bifrost)"
-    option_minimum = 0
-    option_half = 1
-    option_maximum = 2
-    default = 1
+    range_start = 1
+    range_end = 6
+    default = 2
+    # Names from when this was a 3-way choice, so older YAMLs keep working.
+    special_range_names = {"minimum": 1, "half": 3, "maximum": 6}
 
 
 @dataclass
